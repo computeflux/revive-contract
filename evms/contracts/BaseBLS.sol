@@ -2,15 +2,21 @@
 pragma solidity ^0.8.20;
 
 /// @title BaseBLS — Base 网络（OP-Stack）的 BLS 网关
-/// @notice BLS12-381 阈值签名网关：submit(data, hmG1, negSig) 先校验
-///         hmG1 == MAP_FP_TO_G1(keccak256(data))，再验证配对并执行 target.call(data)
-/// @dev 与 EthBLS.sol 语义一致：0x10 在链上现算 hash→G1，把 data 与 hmG1 绑定，
-///      因此伪造/替换 data 无法复用已发布的 (hmG1, negSig)；0x0f 只验证 negSig↔hmG1。
+/// @notice BLS12-381 阈值签名网关：submit(nonce, data, hmG1, negSig) 先校验
+///         nonce == 当前nonce + 1、hmG1 == MAP_FP_TO_G1(keccak256(abi.encode(nonce, data)))，
+///         再验证配对并执行 target.call(data)
+/// @dev 与 EthBLS.sol 语义一致：0x10 在链上现算 hash→G1，把 (nonce, data) 与 hmG1 绑定，
+///      因此伪造/替换 nonce 或 data 都无法复用已发布的 (hmG1, negSig)；0x0f 只验证 negSig↔hmG1。
+/// @dev 防重放：调用方提交的 nonce 必须等于当前 nonce + 1，成功后当前 nonce 更新为该值；
+///      且 nonce 参与签名摘要，旧 (data, negSig) 换新 nonce 也无法通过签名校验。
 contract BaseBLS {
     address public target;
 
     bytes public aggPubkey;
     bytes public g2Generator;
+
+    /// @notice 最近一次成功提交使用的 nonce（初始为 0；提交时必须传 `nonce + 1`）
+    uint256 public nonce;
 
     error MustCallByTarget();
     error PubkeyNotSet();
@@ -23,6 +29,7 @@ contract BaseBLS {
     error CallFailed();
     error MapFpToG1Failed();
     error HmG1Mismatch();
+    error InvalidNonce();
 
     modifier onlyTarget() {
         if (msg.sender != target) revert MustCallByTarget();
@@ -44,18 +51,28 @@ contract BaseBLS {
         target = _target;
     }
 
-    /// @notice 使用调用方提供的 hmG1（= MAP_FP_TO_G1(keccak256(data))，EIP-2537 格式）提交
-    function submit(bytes calldata data, bytes calldata hmG1, bytes calldata negSig) external {
-        _checkHmG1(hmG1, _mapFpToG1(keccak256(data)));
+    /// @notice 使用调用方提供的 hmG1（= MAP_FP_TO_G1(keccak256(abi.encode(nonce, data)))，EIP-2537 格式）提交
+    /// @param _nonce 本次提交序号，必须等于当前 nonce + 1（防重放）
+    function submit(uint256 _nonce, bytes calldata data, bytes calldata hmG1, bytes calldata negSig) external {
+        if (_nonce != nonce + 1) revert InvalidNonce();
+        bytes32 digest = keccak256(abi.encode(_nonce, data));
+        _checkHmG1(hmG1, _mapFpToG1(digest));
         _verifyBLS(negSig, hmG1);
+        nonce = _nonce;
         (bool callSuccess, ) = target.call(data);
         if (!callSuccess) revert CallFailed();
     }
 
-    /// @notice 批量提交：hmG1 = MAP_FP_TO_G1(keccak256(abi.encode(datas)))
-    function batchSubmit(bytes[] calldata datas, bytes calldata hmG1, bytes calldata negSig) external {
-        _checkHmG1(hmG1, _mapFpToG1(keccak256(abi.encode(datas))));
+    /// @notice 批量提交：hmG1 = MAP_FP_TO_G1(keccak256(abi.encode(nonce, datas)))
+    /// @param _nonce 本次提交序号，必须等于当前 nonce + 1（防重放）
+    function batchSubmit(uint256 _nonce, bytes[] calldata datas, bytes calldata hmG1, bytes calldata negSig)
+        external
+    {
+        if (_nonce != nonce + 1) revert InvalidNonce();
+        bytes32 digest = keccak256(abi.encode(_nonce, datas));
+        _checkHmG1(hmG1, _mapFpToG1(digest));
         _verifyBLS(negSig, hmG1);
+        nonce = _nonce;
         for (uint256 i = 0; i < datas.length; i++) {
             (bool callSuccess, ) = target.call(datas[i]);
             if (!callSuccess) revert CallFailed();
@@ -74,7 +91,7 @@ contract BaseBLS {
         return out;
     }
 
-    /// @dev 链上强制 hmG1 == MAP_FP_TO_G1(keccak256(data))，把签名绑定到 data。
+    /// @dev 链上强制 hmG1 == MAP_FP_TO_G1(digest)，把签名绑定到 (nonce, data)。
     function _checkHmG1(bytes calldata hmG1, bytes memory expected) internal pure {
         if (hmG1.length != 128 || expected.length != 128) revert InvalidHmG1Length();
         if (keccak256(hmG1) != keccak256(expected)) revert HmG1Mismatch();

@@ -26,16 +26,20 @@ pub mod subnet {
     use crate::datas::{CodeVersion, NodeID};
     use crate::{Error, ensure};
 
+    /// SUDO 账户（前期管理，稳定后由 close_sudo 置零）
     const GOV_CONTRACT: Storage<Address> = storage!(b"gov_contract");
     const EPOCH_SLOT: Storage<u32> = storage!(b"epoch_slot");
     const EPOCH: Storage<u32> = storage!(b"epoch");
     const LAST_EPOCH_BLOCK: Storage<BlockNumber> = storage!(b"last_epoch_block");
+    /// 真实管理员（侧链多签），首次成功的 set_next_epoch 捕获
     const TEE_CHAIN_MULTI_KEY: Storage<Address> = storage!(b"tee_chain_multi_key");
     const NEXT_SECRET_ID: Storage<u64> = storage!(b"next_secret_id");
     const CODE_VERSIONS: List<u64, CodeVersion> = list!(b"code_versions");
     const SECRET_MORTGAGES: Mapping<u64, U256> = mapping!(b"secret_mortgages");
 
     const SECRETS: Mapping<u64, SecretNode> = mapping!(b"secrets");
+    /// owner → node id（每地址限一个节点）
+    const SECRET_OWNERS: Mapping<Address, u64> = mapping!(b"secret_owners");
 
     const BOOT_NODES: Mapping<u32, u64> = mapping!(b"boot_nodes");
     const BOOT_NODES_LEN: Storage<u32> = storage!(b"boot_nodes_len");
@@ -44,6 +48,9 @@ pub mod subnet {
     const RUNNING_VALIDATOR_IDS: Storage<Vec<u64>> = storage!(b"running_validator_ids");
     const PENDING_VALIDATORS: Mapping<u64, u32> = mapping!(b"pending_validators");
     const PENDING_VALIDATOR_IDS: Storage<Vec<u64>> = storage!(b"pending_validator_ids");
+
+    /// 单次查询最多返回的条数（防止无界遍历与 64KB 堆耗尽）
+    const MAX_QUERY_ITEMS: u32 = 100;
 
     /// Subnet 合约构造函数。
     ///
@@ -72,16 +79,41 @@ pub mod subnet {
     /// - `Ok(())`：初始化成功或已经初始化过。
     #[revive(message, write)]
     pub fn init() -> Result<(), Error> {
-        if let Some(_) = GOV_CONTRACT.get() {
+        if GOV_CONTRACT.get().is_some() {
             return Ok(());
         }
+        // 部署流程必须保证 deploy+init 原子执行；合约内不设调用者门禁。
+        // Deployment must execute deploy+init atomically; no caller gate is enforced here.
         let caller = env().caller();
         GOV_CONTRACT.set(&caller);
         EPOCH_SLOT.set(&72000u32);
         EPOCH.set(&0u32);
         LAST_EPOCH_BLOCK.set(&0u32);
+        // GOV_CONTRACT 是 SUDO（前期管理）；TEE_CHAIN_MULTI_KEY 是真实管理员，
+        // 由首次成功的 set_next_epoch 捕获（侧链地址）。
+        // GOV_CONTRACT is the SUDO account; TEE_CHAIN_MULTI_KEY is the real admin,
+        // captured by the first successful set_next_epoch (side chain).
         TEE_CHAIN_MULTI_KEY.set(&Address::zero());
         NEXT_SECRET_ID.set(&0u64);
+        Ok(())
+    }
+
+    /// 查询当前治理合约地址。
+    #[revive(message)]
+    pub fn gov() -> Address {
+        GOV_CONTRACT.get().unwrap_or(Address::zero())
+    }
+
+    /// 关闭 SUDO 账户（`GOV_CONTRACT` 置零），正式把管理权交给侧链。
+    /// 需先由侧链通过 `set_next_epoch` 建立 `TEE_CHAIN_MULTI_KEY`。
+    #[revive(message, write)]
+    pub fn close_sudo() -> Result<(), Error> {
+        ensure_from_gov()?;
+        ensure!(
+            TEE_CHAIN_MULTI_KEY.get().unwrap_or(Address::zero()) != Address::zero(),
+            Error::InvalidTeeChainCaller
+        );
+        GOV_CONTRACT.set(&Address::zero());
         Ok(())
     }
 
@@ -223,18 +255,21 @@ pub mod subnet {
     /// # 返回值
     /// - `Vec<(u64, SecretNode)>`：Secret Node ID 与详细信息的列表。
     #[revive(message)]
-    pub fn secrets() -> Vec<(u64, SecretNode)> {
+    pub fn secrets(limit: u32) -> Vec<(u64, SecretNode)> {
+        let limit = limit.min(MAX_QUERY_ITEMS) as u64;
+        if limit == 0 {
+            return Vec::new();
+        }
         let next_id = NEXT_SECRET_ID.get().unwrap_or(0);
-        let mut out = Vec::new();
-        for id in 0..next_id {
+        // 只取最新的 `limit` 个，避免全量遍历
+        let start = next_id.saturating_sub(limit);
+        let mut out = Vec::with_capacity((next_id - start) as usize);
+        for id in start..next_id {
             if let Some(node) = SECRETS.get(&id) {
                 out.push((id, node));
             }
         }
         out.reverse();
-        if out.len() > 10000 {
-            out.truncate(10000);
-        }
         out
     }
 
@@ -266,6 +301,10 @@ pub mod subnet {
     ) -> Result<NodeID, Error> {
         let caller = env().caller();
         ensure!(!bls.is_empty(), Error::InvalidBlsKey);
+        ensure!(
+            SECRET_OWNERS.get(&caller).is_none(),
+            Error::SecretNodeAlreadyExists
+        );
         let now = env().block_number();
         let node = SecretNode {
             name,
@@ -282,13 +321,8 @@ pub mod subnet {
         let id = NEXT_SECRET_ID.get().unwrap_or(0);
         let next = id.checked_add(1).ok_or(Error::NodeNotExist)?;
         NEXT_SECRET_ID.set(&next);
+        SECRET_OWNERS.set(&caller, &id);
         SECRETS.set(&id, &node);
-        if id == 0 {
-            RUNNING_VALIDATORS.set(&0u64, &1u32);
-            let mut ids = Vec::new();
-            ids.push(0u64);
-            RUNNING_VALIDATOR_IDS.set(&ids);
-        }
         Ok(id)
     }
 
@@ -342,11 +376,12 @@ pub mod subnet {
     /// - `Ok(())`：存款成功。
     /// - `Err(Error::NodeNotExist)`：节点不存在。
     /// - `Err(Error::WorkerNotOwnedByCaller)`：调用者不是节点拥有者。
-    #[revive(message, write)]
+    #[revive(message, write, payable)]
     pub fn secret_deposit(id: NodeID, deposit: U256) -> Result<(), Error> {
         let caller = env().caller();
         let node = SECRETS.get(&id).ok_or(Error::NodeNotExist)?;
         ensure!(node.owner == caller, Error::WorkerNotOwnedByCaller);
+        ensure!(node.terminal_block.is_none(), Error::NodeNotExist);
         let transferred = env().value_transferred();
         ensure!(transferred >= deposit, Error::DepositNotEnough);
 
@@ -402,6 +437,45 @@ pub mod subnet {
         }
         node.terminal_block = Some(env().block_number());
         SECRETS.set(&id, &node);
+        SECRET_OWNERS.clear(&node.owner);
+        Ok(())
+    }
+
+    /// 查询 Secret 节点抵押余额。
+    #[revive(message)]
+    pub fn secret_mortgage(id: NodeID) -> U256 {
+        SECRET_MORTGAGES.get(&id).unwrap_or(U256::ZERO)
+    }
+
+    /// 取回 Secret 节点抵押（仅 owner；节点不得处于运行/待处理状态）。
+    #[revive(message, write)]
+    pub fn secret_unmortgage(id: NodeID, amount: U256) -> Result<(), Error> {
+        let caller = env().caller();
+        let node = SECRETS.get(&id).ok_or(Error::NodeNotExist)?;
+        ensure!(node.owner == caller, Error::WorkerNotOwnedByCaller);
+        ensure!(amount > U256::ZERO, Error::MortgageNotEnough);
+        if RUNNING_VALIDATOR_IDS
+            .get()
+            .unwrap_or_default()
+            .iter()
+            .any(|n| *n == id)
+        {
+            return Err(Error::NodeIsRunning);
+        }
+        if PENDING_VALIDATOR_IDS
+            .get()
+            .unwrap_or_default()
+            .iter()
+            .any(|n| *n == id)
+        {
+            return Err(Error::NodeIsRunning);
+        }
+        let mortgage = SECRET_MORTGAGES.get(&id).unwrap_or(U256::ZERO);
+        ensure!(mortgage >= amount, Error::MortgageNotEnough);
+        SECRET_MORTGAGES.set(&id, &(mortgage - amount));
+        env()
+            .transfer(&caller, &amount)
+            .map_err(|_| Error::TransferFailed)?;
         Ok(())
     }
 
@@ -506,12 +580,13 @@ pub mod subnet {
 
     /// 推进到下一个 epoch 并更新验证者集合。
     ///
-    /// 侧链调用此函数来触发 epoch 切换。首次调用时会将调用者地址记录为侧链多签地址；
-    /// 后续调用必须由该多签地址发起。调用时需满足距离上一个 epoch 已超过 `epoch_slot` 区块数。
+    /// 侧链调用此函数来触发 epoch 切换。首次成功调用会将调用者设为真实管理员
+    /// （`TEE_CHAIN_MULTI_KEY`，侧链地址），后续仅该地址可调用。
+    /// 调用时需满足距离上一个 epoch 已超过 `epoch_slot` 区块数。
     /// epoch 切换后会调用 `calc_new_validators` 合并 pending 列表，更新运行中的验证者集合。
     ///
     /// # 调用权限
-    /// 首次调用可为任何人（将调用者设为侧链多签地址）；后续仅侧链多签地址可调用。
+    /// 首次成功调用可为任何人（将调用者设为侧链多签）；后续仅该地址可调用。
     ///
     /// # 参数
     /// - `_node_id`：节点 ID（当前未使用，保留用于未来扩展）。
@@ -623,8 +698,13 @@ pub mod subnet {
             RUNNING_VALIDATORS.set(&nid, &pow);
         }
         RUNNING_VALIDATOR_IDS.set(&new_ids);
+        // 清理被移除节点的旧权重，避免 secret_update 误判为运行中
+        for pid in pending_ids.iter() {
+            if PENDING_VALIDATORS.get(pid).unwrap_or(0) == 0 {
+                RUNNING_VALIDATORS.clear(pid);
+            }
+        }
         // 清除已处理的 pending 记录，防止存储膨胀
-        // Clear processed pending records to prevent storage bloat
         for pid in pending_ids.iter() {
             PENDING_VALIDATORS.clear(&pid);
         }
@@ -664,15 +744,20 @@ pub mod subnet {
 
     /// 查询所有 TEE 程序版本列表
     #[revive(message)]
-    pub fn code_versions() -> Vec<(u64, CodeVersion)> {
-        let total = CODE_VERSIONS.len();
-        CODE_VERSIONS.list(0u64, total as u32)
+    pub fn code_versions(limit: u32) -> Vec<(u64, CodeVersion)> {
+        let limit = limit.min(MAX_QUERY_ITEMS);
+        CODE_VERSIONS.list(0u64, limit)
     }
 
+    /// SUDO（GOV_CONTRACT）或真实管理员（TEE_CHAIN_MULTI_KEY）均可调用。
     fn ensure_from_gov() -> Result<(), Error> {
         let caller = env().caller();
         let gov = GOV_CONTRACT.get().unwrap_or(Address::zero());
-        ensure!(caller == gov, Error::MustCallByMainContract);
+        let tee = TEE_CHAIN_MULTI_KEY.get().unwrap_or(Address::zero());
+        ensure!(
+            (gov != Address::zero() && caller == gov) || (tee != Address::zero() && caller == tee),
+            Error::MustCallByMainContract
+        );
         Ok(())
     }
 }

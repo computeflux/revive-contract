@@ -6,6 +6,8 @@ pragma solidity ^0.8.20;
 /// @dev 使用 EIP-2537 预编译进行 BLS 配对验证（Ethereum 主网 Fusaka / Polkadot Hub 等
 ///      激活了 BLS 预编译的 L1 链）；Base 网络用 BaseBLS.sol（hmG1 由调用方提供）
 /// @dev 权限由目标合约（Subnet）代理，BLS 本身不存储 govContract
+/// @dev 防重放：提交的 nonce 必须等于当前 nonce + 1，成功后当前 nonce 更新为该值；
+///      nonce 参与签名摘要（keccak256(abi.encode(nonce, data))），旧消息换 nonce 也无法重放。
 contract EthBLS {
     address public target;
 
@@ -13,6 +15,9 @@ contract EthBLS {
     bytes public aggPubkey;
     // G2 generator（256 bytes EIP-2537 格式）
     bytes public g2Generator;
+
+    /// @notice 最近一次成功提交使用的 nonce（初始为 0；提交时必须传 `nonce + 1`）
+    uint256 public nonce;
 
     error MustCallByTarget();
     error PubkeyNotSet();
@@ -24,6 +29,7 @@ contract EthBLS {
     error BLSSignatureInvalid();
     error MapFpToG1Failed();
     error CallFailed();
+    error InvalidNonce();
 
     modifier onlyTarget() {
         if (msg.sender != target) revert MustCallByTarget();
@@ -46,22 +52,29 @@ contract EthBLS {
     }
 
     /// @notice 通过 BLS 签名提交单个交易到目标合约
+    /// @param _nonce 本次提交序号，必须等于当前 nonce + 1（防重放）
     /// @param data 目标合约调用数据
     /// @param negSig 取反后的 BLS G1 签名（128 bytes EIP-2537 格式）
-    function submit(bytes calldata data, bytes calldata negSig) external {
-        bytes32 msgHash = keccak256(data);
+    /// @dev 签名摘要 = keccak256(abi.encode(nonce, data))，因此 nonce 受签名保护。
+    function submit(uint256 _nonce, bytes calldata data, bytes calldata negSig) external {
+        if (_nonce != nonce + 1) revert InvalidNonce();
+        bytes32 msgHash = keccak256(abi.encode(_nonce, data));
         bytes memory hmG1 = _mapFpToG1(msgHash);
-        _verifyAndExecute(data, negSig, hmG1);
+        _verifyAndExecute(_nonce, data, negSig, hmG1);
     }
 
     /// @notice 通过 BLS 签名批量提交多个交易到目标合约
+    /// @param _nonce 本次提交序号，必须等于当前 nonce + 1（防重放）
     /// @param datas 目标合约调用数据数组
     /// @param negSig 取反后的 BLS G1 签名（128 bytes EIP-2537 格式）
-    function batchSubmit(bytes[] calldata datas, bytes calldata negSig) external {
-        bytes32 msgHash = keccak256(abi.encode(datas));
+    /// @dev 签名摘要 = keccak256(abi.encode(nonce, datas))。
+    function batchSubmit(uint256 _nonce, bytes[] calldata datas, bytes calldata negSig) external {
+        if (_nonce != nonce + 1) revert InvalidNonce();
+        bytes32 msgHash = keccak256(abi.encode(_nonce, datas));
         bytes memory hmG1 = _mapFpToG1(msgHash);
         // 验证一次签名
         _verifyBLS(negSig, hmG1);
+        nonce = _nonce;
 
         // 逐个执行目标调用
         for (uint256 i = 0; i < datas.length; i++) {
@@ -70,8 +83,11 @@ contract EthBLS {
         }
     }
 
-    function _verifyAndExecute(bytes calldata data, bytes calldata negSig, bytes memory hmG1) internal {
+    function _verifyAndExecute(uint256 _nonce, bytes calldata data, bytes calldata negSig, bytes memory hmG1)
+        internal
+    {
         _verifyBLS(negSig, hmG1);
+        nonce = _nonce;
 
         // 验证通过，执行目标调用
         (bool callSuccess, ) = target.call(data);

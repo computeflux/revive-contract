@@ -757,3 +757,116 @@ fn withdraw_applies_fee() {
     let pending = token::get_pending_withdrawal_sol(100u64);
     assert_eq!(pending.amount, U256::from(950u64));
 }
+
+// ---------- C-01: 治理权轮换 ----------
+
+#[test]
+fn transfer_owner_works_and_zero_rejected() {
+    setup_deployed_and_inited(); // owner = alice
+    assert_eq!(
+        token::transfer_owner(Address::zero()),
+        Err(Error::ZeroAddress)
+    );
+    assert!(token::transfer_owner(bob()).is_ok());
+    assert_eq!(token::owner(), bob());
+    // 旧 owner 不再有权限
+    assert_eq!(token::set_rate(U256::from(1u64)), Err(Error::OnlyOwner));
+}
+
+#[test]
+fn solidity_selectors_dispatch_to_sol_functions() {
+    setup_deployed_and_inited();
+    let _ = token::set_subnet(subnet_addr());
+
+    // owner() = 0x8da5cb5b
+    with_engine(|e| {
+        e.set_call_data(&[0x8d, 0xa5, 0xcb, 0x5b]);
+        e.value_transferred = U256::ZERO;
+    });
+    let payload = std::panic::catch_unwind(|| super::call()).unwrap_err();
+    let rv = payload
+        .downcast_ref::<wrevive_api::ReturnValuePanic>()
+        .expect("ReturnValuePanic");
+    assert_eq!(rv.1.len(), 32);
+    let mut addr = [0u8; 20];
+    addr.copy_from_slice(&rv.1[12..32]);
+    assert_eq!(Address::from(addr), alice());
+
+    // recharge() = 0x4cddae28
+    let before = token::get_latest_nonce();
+    with_engine(|e| {
+        e.set_call_data(&[0x4c, 0xdd, 0xae, 0x28]);
+        e.value_transferred = U256::from(1_000_000_000_000_000u64);
+    });
+    let _ = std::panic::catch_unwind(|| super::call());
+    assert_eq!(token::get_latest_nonce(), before + 1);
+}
+
+#[test]
+fn set_erc20_token_zero_rate_rejected() {
+    setup_deployed_and_inited();
+    let erc = Address::from([77u8; 20]);
+    assert_eq!(
+        token::set_erc20_token(erc, true, U256::ZERO, U256::from(1u64)),
+        Err(Error::AmountMustBeGreaterThanZero)
+    );
+}
+
+#[test]
+fn recharge_erc20_accepts_no_return_data() {
+    setup_deployed_and_inited();
+    let _ = token::set_subnet(subnet_addr());
+    let erc = Address::from([77u8; 20]);
+    let _ = token::set_erc20_token(erc, true, U256::from(4000u64), U256::from(1_000_000u64));
+    with_engine(|e| {
+        e.register_contract(erc, || {});
+    });
+    let points = token::recharge_erc20(erc, U256::from(1_000_000_000u64)).unwrap();
+    assert_eq!(points, U256::from(3_800_000u64));
+}
+
+#[test]
+fn fallback_reverts_on_zero_points() {
+    setup_deployed_and_inited();
+    with_engine(|e| e.value_transferred = U256::from(1u64));
+    let payload = std::panic::catch_unwind(|| token::fallback()).unwrap_err();
+    let rv = payload
+        .downcast_ref::<wrevive_api::ReturnValuePanic>()
+        .expect("ReturnValuePanic");
+    assert!(rv.0.contains(wrevive_api::ReturnFlags::REVERT));
+}
+
+#[test]
+fn pending_fee_is_recorded() {
+    setup_with_unit(U256::from(1u64), U256::from(1u64));
+    let _ = token::set_subnet(subnet_addr());
+    with_engine(|e| e.set_caller(subnet_addr().into()));
+    token::withdraw(alice(), U256::from(1000u64), 43u64).unwrap();
+    assert_eq!(token::get_pending_fee(43u64), U256::from(50u64));
+    let p = token::get_pending_withdrawal_sol(43u64);
+    assert_eq!(p.amount, U256::from(950u64));
+    assert_eq!(p.status, WITHDRAWAL_STATUS_PENDING);
+}
+
+#[test]
+fn emergency_withdraw_owner_only() {
+    setup_deployed_and_inited();
+    with_engine(|e| e.set_caller(bob().into()));
+    assert_eq!(token::emergency_withdraw(), Err(Error::OnlyOwner));
+    with_engine(|e| e.set_caller(alice().into()));
+    assert!(token::emergency_withdraw().is_ok());
+}
+
+#[test]
+fn get_events_is_bounded() {
+    setup_with_unit(U256::from(1u64), U256::from(1u64));
+    let _ = token::set_subnet(subnet_addr());
+    for _ in 0..3 {
+        with_engine(|e| e.value_transferred = U256::from(100u64));
+        token::recharge().unwrap();
+    }
+    assert_eq!(token::get_latest_nonce(), 3);
+    assert_eq!(token::get_events(1, 0, 2).len(), 2);
+    assert_eq!(token::get_events(1, 0, 0).len(), 0);
+    assert_eq!(token::get_events(3, 0, 10).len(), 1);
+}

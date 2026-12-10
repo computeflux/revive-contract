@@ -91,8 +91,13 @@ pub mod token {
     /// 事件存储: nonce → EventRecord
     const EVENTS: Mapping<u64, EventRecord> = mapping!(b"events");
 
+    /// 单次查询最多返回的条数（防止无界遍历与 64KB 堆耗尽）
+    const MAX_QUERY_ITEMS: u32 = 100;
+
     /// 待提现记录: nonce → PendingWithdrawal
     const PENDING_WITHDRAWALS: Mapping<u64, PendingWithdrawal> = mapping!(b"pending_wd_v2");
+    /// 待提现手续费: nonce → fee（pending 分支记录，claim 时结算）
+    const PENDING_FEES: Mapping<u64, U256> = mapping!(b"pending_fees");
 
     // ========== 构造函数 ==========
     #[revive(constructor)]
@@ -107,7 +112,10 @@ pub mod token {
             return Ok(());
         }
         let api = env();
-        let owner_addr = owner.unwrap_or(api.caller());
+        // 部署流程必须保证 deploy+init 原子执行；合约内不设调用者门禁。
+        // Deployment must execute deploy+init atomically; no caller gate is enforced here.
+        let caller = api.caller();
+        let owner_addr = owner.unwrap_or(caller);
         OWNER.set(&owner_addr);
         if RATE.get().is_none() {
             RATE.set(&U256::from(4000u64));
@@ -127,6 +135,49 @@ pub mod token {
         ensure_owner()?;
         ensure!(subnet_addr != Address::zero(), Error::ZeroAddress);
         SUBNET.set(&subnet_addr);
+        Ok(())
+    }
+
+    /// 转移 Owner（仅当前 Owner）。零地址被拒绝。
+    #[revive(message, write)]
+    pub fn transfer_owner(new_owner: Address) -> Result<(), Error> {
+        ensure_owner()?;
+        ensure!(new_owner != Address::zero(), Error::ZeroAddress);
+        OWNER.set(&new_owner);
+        Ok(())
+    }
+
+    /// 查询待提现手续费（按 nonce）。
+    #[revive(message)]
+    pub fn get_pending_fee(nonce: u64) -> U256 {
+        PENDING_FEES.get(&nonce).unwrap_or(U256::ZERO)
+    }
+
+    /// 紧急提取合约持有的原生币（仅 owner）。
+    #[revive(message, write)]
+    pub fn emergency_withdraw() -> Result<(), Error> {
+        ensure_owner()?;
+        let owner = OWNER.get().unwrap_or(Address::zero());
+        let balance = env().balance();
+        if balance > U256::ZERO {
+            env()
+                .transfer(&owner, &balance)
+                .map_err(|_| Error::TransferFailed)?;
+        }
+        Ok(())
+    }
+
+    /// 紧急提取合约持有的 ERC20（仅 owner）。
+    #[revive(message, write)]
+    pub fn emergency_withdraw_erc20(token: Address) -> Result<(), Error> {
+        ensure_owner()?;
+        let owner = OWNER.get().unwrap_or(Address::zero());
+        let calldata = build_balance_of_calldata(&env().address());
+        let balance = call_erc20_view(&token, &calldata).unwrap_or(U256::ZERO);
+        if balance > U256::ZERO {
+            let transfer_calldata = build_transfer_calldata(&owner, balance);
+            call_erc20(&token, &transfer_calldata)?;
+        }
         Ok(())
     }
 
@@ -187,6 +238,7 @@ pub mod token {
     ) -> Result<(), Error> {
         ensure_owner()?;
         ensure!(token != Address::zero(), Error::ZeroAddress);
+        ensure!(rate > U256::from(0u64), Error::AmountMustBeGreaterThanZero);
         ensure!(unit > U256::from(0u64), Error::AmountMustBeGreaterThanZero);
 
         // 新代币加入列表
@@ -222,12 +274,19 @@ pub mod token {
     }
 
     // ========== 充值/提现 (Sol ABI) ==========
-    #[revive(message, write, payable, sol)]
+    #[revive(
+        message,
+        write,
+        payable,
+        sol,
+        selector = "0x4cddae28",
+        name = "recharge"
+    )]
     pub fn recharge_sol() -> Result<U256, Error> {
         recharge_impl()
     }
 
-    #[revive(message, write, sol)]
+    #[revive(message, write, sol, selector = "0x8dd808fa", name = "rechargeErc20")]
     pub fn recharge_erc20(token: Address, amount: U256) -> Result<U256, Error> {
         recharge_erc20_impl(token, amount)
     }
@@ -244,13 +303,19 @@ pub mod token {
     }
 
     #[revive(message)]
-    pub fn get_events(from: u64, to: u64) -> Vec<EventRecord> {
-        let end = if to == 0 {
-            EVENT_NONCE.get().unwrap_or(0u64)
-        } else {
-            to
-        };
-        let mut events = Vec::new();
+    pub fn get_events(from: u64, to: u64, limit: u32) -> Vec<EventRecord> {
+        let limit = limit.min(MAX_QUERY_ITEMS) as u64;
+        if limit == 0 {
+            return Vec::new();
+        }
+        let nonce = EVENT_NONCE.get().unwrap_or(0u64);
+        // `to == 0` 表示查到最新；先 clamp 到当前 nonce，再按 limit 截断
+        let end = if to == 0 { nonce } else { to.min(nonce) };
+        if from > end {
+            return Vec::new();
+        }
+        let end = end.min(from.saturating_add(limit - 1));
+        let mut events = Vec::with_capacity((end - from + 1) as usize);
         for n in from..=end {
             if let Some(ev) = EVENTS.get(&n) {
                 events.push(ev);
@@ -318,7 +383,7 @@ pub mod token {
 
     // ========== 查询 (Sol ABI) ==========
 
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0xc718a401", name = "toPoints")]
     pub fn to_points_sol(dot_amount: U256) -> U256 {
         let rate = RATE.get().unwrap_or(U256::from(4000u64));
         let token_unit = TOKEN_UNIT
@@ -327,30 +392,30 @@ pub mod token {
         dot_amount * rate / token_unit
     }
 
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0x679aefce", name = "getRate")]
     pub fn get_rate_sol() -> U256 {
         RATE.get().unwrap_or(U256::from(4000u64))
     }
 
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0x8da5cb5b", name = "owner")]
     pub fn owner_sol() -> Address {
         OWNER.get().unwrap_or(Address::zero())
     }
 
     /// Native token 充值是否启用 (Sol ABI)
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0xe3d1ddbe", name = "getNativeActive")]
     pub fn get_native_active_sol() -> bool {
         NATIVE_ACTIVE.get().unwrap_or(true) // 默认开启
     }
 
     /// 充值协议费率 (Sol ABI, 基点)
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0x62df0d95", name = "getRechargeFeeRate")]
     pub fn get_recharge_fee_rate_sol() -> U256 {
         RECHARGE_FEE_RATE.get().unwrap_or(U256::from(500u64))
     }
 
     /// 提现协议费率 (Sol ABI, 基点)
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0x84719695", name = "getWithdrawFeeRate")]
     pub fn get_withdraw_fee_rate_sol() -> U256 {
         WITHDRAW_FEE_RATE.get().unwrap_or(U256::from(500u64))
     }
@@ -384,7 +449,7 @@ pub mod token {
     }
 
     // ========== ERC20 查询 sol ==========
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0xab2ea17c", name = "getERC20Config")]
     pub fn get_erc20_config_sol(token: Address) -> (bool, U256, U256) {
         match ERC20_TOKENS.get(&token) {
             Some(c) => (c.active, c.rate, c.unit),
@@ -401,14 +466,14 @@ pub mod token {
     }
 
     /// 已注册 ERC20 代币数量 (Sol ABI)
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0xd904d11e", name = "getERC20Count")]
     pub fn get_erc20_count_sol() -> U256 {
         let list = ERC20_TOKEN_LIST.get().unwrap_or_default();
         U256::from(list.len() as u64)
     }
 
     /// 返回 ERC20 代币列表 | Return ERC20 token list
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0x6657df03", name = "getERC20List")]
     pub fn get_erc20_list_sol() -> Vec<(Address, bool, U256, U256)> {
         let list = ERC20_TOKEN_LIST.get().unwrap_or_default();
         let mut result = Vec::with_capacity(list.len());
@@ -422,7 +487,7 @@ pub mod token {
 
     /// 查询待提现记录（按 nonce）
     /// 返回的 PendingWithdrawal 中 user 为 address(0) 表示该 nonce 不存在
-    #[revive(message, sol)]
+    #[revive(message, sol, selector = "0x946f508a", name = "getPendingWithdrawal")]
     pub fn get_pending_withdrawal_sol(nonce: u64) -> PendingWithdrawal {
         PENDING_WITHDRAWALS
             .get(&nonce)
@@ -435,7 +500,7 @@ pub mod token {
     }
 
     /// 用户领取待提现资金（按 nonce）
-    #[revive(message, write, sol)]
+    #[revive(message, write, sol, selector = "0x71af55ee", name = "claimWithdrawal")]
     pub fn claim_withdrawal_sol(nonce: u64) -> Result<(), Error> {
         let caller = env().caller();
         let mut pending = PENDING_WITHDRAWALS
@@ -450,20 +515,42 @@ pub mod token {
             return Err(Error::InsufficientBalance);
         }
 
+        pending.status = WITHDRAWAL_STATUS_DONE;
+        PENDING_WITHDRAWALS.set(&nonce, &pending);
+
+        let fee = PENDING_FEES.get(&nonce).unwrap_or(U256::ZERO);
+        let total = pending.amount + fee;
         if pending.token == Address::zero() {
-            if env().balance() < pending.amount {
+            if env().balance() < total {
                 return Err(Error::InsufficientBalance);
+            }
+            if fee > U256::ZERO {
+                let subnet = SUBNET.get().unwrap_or(Address::zero());
+                ensure!(subnet != Address::zero(), Error::ZeroAddress);
+                env()
+                    .transfer(&subnet, &fee)
+                    .map_err(|_| Error::TransferFailed)?;
             }
             env()
                 .transfer(&caller, &pending.amount)
                 .map_err(|_| Error::TransferFailed)?;
         } else {
+            let balance_calldata = build_balance_of_calldata(&env().address());
+            let contract_balance =
+                call_erc20_view(&pending.token, &balance_calldata).unwrap_or(U256::ZERO);
+            if contract_balance < total {
+                return Err(Error::InsufficientBalance);
+            }
+            if fee > U256::ZERO {
+                let subnet = SUBNET.get().unwrap_or(Address::zero());
+                ensure!(subnet != Address::zero(), Error::ZeroAddress);
+                let fee_calldata = build_transfer_calldata(&subnet, fee);
+                call_erc20(&pending.token, &fee_calldata)?;
+            }
             let calldata = build_transfer_calldata(&caller, pending.amount);
             call_erc20(&pending.token, &calldata)?;
         }
-
-        pending.status = WITHDRAWAL_STATUS_DONE;
-        PENDING_WITHDRAWALS.set(&nonce, &pending);
+        PENDING_FEES.clear(&nonce);
 
         // 通知 teechain 提现完成
         let mut args = Vec::new();
@@ -473,7 +560,13 @@ pub mod token {
     }
 
     /// 用户取消待提现（按 nonce）
-    #[revive(message, write, sol)]
+    #[revive(
+        message,
+        write,
+        sol,
+        selector = "0x2bd34cc9",
+        name = "cancelWithdrawal"
+    )]
     pub fn cancel_withdrawal_sol(nonce: u64) -> Result<(), Error> {
         let caller = env().caller();
         let mut pending = PENDING_WITHDRAWALS
@@ -518,6 +611,9 @@ pub mod token {
                 }
             }
             let points = value_to_points(net_value);
+            if points == U256::from(0u64) {
+                api.return_value(ReturnFlags::REVERT, &[]);
+            }
             let caller = api.caller();
 
             // 积分由 TEE 子链管理，合约只发事件
@@ -628,6 +724,7 @@ pub mod token {
                 status: WITHDRAWAL_STATUS_PENDING,
             },
         );
+        PENDING_FEES.set(&nonce, &fee);
         Ok(())
     }
 
@@ -745,6 +842,7 @@ pub mod token {
                 status: WITHDRAWAL_STATUS_PENDING,
             },
         );
+        PENDING_FEES.set(&nonce, &fee);
         Ok(())
     }
 
@@ -829,6 +927,10 @@ pub mod token {
 
         // 解析 bool 返回值: ERC20 transfer 返回 uint256(bool)，大端，最后一字节为 0/1
         let len = api.return_data_size() as usize;
+        if len == 0 {
+            // 部分 ERC20 成功时不返回数据；视为成功
+            return Ok(());
+        }
         if len < 32 {
             return Err(Error::ERC20TransferFailed);
         }

@@ -58,7 +58,7 @@ Shared data types live in [`primitives`](primitives) (`K8sCluster`, `Ip`, `RunPr
 ### How the Subnet works
 
 #### 1. Governance bootstrap
-`init()` records the caller as the **governance contract** (`gov`). Governance-only setters configure the network: `set_region`, `set_level_price`, `set_asset`, `set_min_mortgage`, `set_level_min_mortgage`, `set_epoch_slot`, `set_boot_nodes`, and TEE `add_code_version` / `delete_code_version`.
+`init()` records the caller as the **SUDO** account (`gov`) for bootstrap management; after the contract stabilizes, `close_sudo()` sets it to zero. `TEE_CHAIN_MULTI_KEY` is the real administrator, captured by the first successful `set_next_epoch` (the side-chain address). Governance-only setters accept either SUDO or the tee-chain key: `set_region`, `set_level_price`, `set_asset`, `set_min_mortgage`, `set_level_min_mortgage`, `set_epoch_slot`, `set_boot_nodes`, and TEE `add_code_version` / `delete_code_version`.
 
 #### 2. Worker (compute) lifecycle
 Compute providers register and stake real funds:
@@ -72,10 +72,10 @@ Compute providers register and stake real funds:
 #### 3. Secret Node (TEE validator) lifecycle & epochs
 Secret Nodes form the TEE consensus / validator set:
 
-1. `secret_register(name, validator_id, p2p_id, ip, port, bls)` — register a validator (BLS key required). Node `0` bootstraps the running set.
-2. `secret_deposit` / `secret_delete` — stake and de-register (must not be active/pending, stake must be zero).
+1. `secret_register(name, validator_id, p2p_id, ip, port, bls)` — register a validator (BLS key required, one node per address). Node `0` must be joined by governance like any other node (no automatic bootstrap).
+2. `secret_deposit` / `secret_unmortgage` / `secret_delete` — stake, withdraw stake (only when not running/pending), de-register (stake must be zero).
 3. `validator_join(id)` / `validator_delete(id)` — governance queues weight changes into a **pending** set.
-4. `set_next_epoch(node_id)` — the side-chain multisig advances the epoch once `epoch_slot` blocks have passed; `calc_new_validators()` merges pending → running, dropping zero-weight nodes.
+4. `set_next_epoch(node_id)` — the side-chain multisig advances the epoch once `epoch_slot` blocks have passed; `calc_new_validators()` merges pending → running, dropping zero-weight nodes. The first successful `set_next_epoch` caller (the side-chain address) becomes `TEE_CHAIN_MULTI_KEY`; subsequent calls require it.
 5. `validators()`, `next_epoch_validators()`, `boot_nodes()` — read the active/next validator sets for off-chain consensus clients.
 
 #### 4. TEE code versions
@@ -179,7 +179,7 @@ revive-contract/
 ### 子网如何运作
 
 #### 1. 治理引导
-`init()` 将调用者记录为**治理合约**（`gov`）。仅治理可调用的设置项配置整个网络：`set_region`、`set_level_price`、`set_asset`、`set_min_mortgage`、`set_level_min_mortgage`、`set_epoch_slot`、`set_boot_nodes`，以及 TEE 的 `add_code_version` / `delete_code_version`。
+`init()` 将调用者记录为 **SUDO** 账户（`gov`）用于前期管理；合约稳定后由 `close_sudo()` 将其置零。`TEE_CHAIN_MULTI_KEY` 是真实管理员，由首次成功的 `set_next_epoch` 捕获（侧链地址）。仅治理可调用的设置项接受 SUDO 或侧链多签：`set_region`、`set_level_price`、`set_asset`、`set_min_mortgage`、`set_level_min_mortgage`、`set_epoch_slot`、`set_boot_nodes`，以及 TEE 的 `add_code_version` / `delete_code_version`。
 
 #### 2. Worker（算力）生命周期
 算力提供者注册并抵押真实资金：
@@ -193,10 +193,10 @@ revive-contract/
 #### 3. Secret Node（TEE 验证者）生命周期与 epoch
 Secret 节点组成 TEE 共识 / 验证者集合：
 
-1. `secret_register(name, validator_id, p2p_id, ip, port, bls)` —— 注册验证者（需 BLS 公钥）。节点 `0` 会引导初始运行集合。
-2. `secret_deposit` / `secret_delete` —— 抵押与注销（不得处于运行/待处理状态，且抵押须为 0）。
+1. `secret_register(name, validator_id, p2p_id, ip, port, bls)` —— 注册验证者（需 BLS 公钥，每个地址限一个节点）。节点 `0` 不再自动引导运行集合，需 governance 像其他节点一样 `validator_join`。
+2. `secret_deposit` / `secret_unmortgage` / `secret_delete` —— 抵押、取回抵押（仅非运行/待处理状态）、注销（抵押须为 0）。
 3. `validator_join(id)` / `validator_delete(id)` —— 治理将权重变更加入**待处理（pending）**集合。
-4. `set_next_epoch(node_id)` —— 侧链多签在经过 `epoch_slot` 个区块后推进 epoch；`calc_new_validators()` 将 pending 合并进 running，剔除权重为 0 的节点。
+4. `set_next_epoch(node_id)` —— 侧链多签在经过 `epoch_slot` 个区块后推进 epoch；`calc_new_validators()` 将 pending 合并进 running，剔除权重为 0 的节点。首次成功的 `set_next_epoch` 调用者（侧链地址）成为 `TEE_CHAIN_MULTI_KEY`；后续调用必须是该地址。
 5. `validators()`、`next_epoch_validators()`、`boot_nodes()` —— 供链下共识客户端读取当前 / 下一个验证者集合。
 
 #### 4. TEE 代码版本
