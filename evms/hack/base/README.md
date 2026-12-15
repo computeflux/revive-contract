@@ -8,7 +8,7 @@ Hardhat 网络配置在 `../../hardhat.config.base.js`（`hardhat.config.polkado
 
 | 合约 | 说明 |
 |------|------|
-| `BaseBLS` | **Base 网络的 BLS 网关**（EIP-2537 `0x0f` pairing）。`submit(data, hmG1, negSig)` 验证通过后 `target.call(data)`。hmG1 = MAP_FP_TO_G1(keccak256(data))，由 tee-node（`ext/blscontract`，签名入口 `BLSSignEIP2537`）在链下算好随签名提交；链上验签把签名绑死在 hmG1，伪造 data 无法复用已发布签名。 |
+| `BaseBLS` | **Base 网络的 BLS 网关**（EIP-2537 `0x0f` pairing）。`submit(nonce, data, hmG1, negSig)` / `batchSubmit(nonce, datas, hmG1, negSig)` 验证通过后 `target.call(data|datas)`。nonce 防重放：必须等于链上 `nonce()`+1，成功后链上 nonce 更新为该值，同 nonce 重复提交被 `InvalidNonce` 拒绝。hmG1 = MAP_FP_TO_G1(keccak256(abi.encode(nonce, data\|datas)))，由 tee-node（`ext/blscontract`，签名入口 `BLSSignEIP2537`）在链下算好随签名提交；链上 `_checkHmG1` 重算比对，把 (nonce, data) 绑死在 hmG1，伪造 data 或替换 nonce 都无法复用已发布签名（`HmG1Mismatch`）。 |
 | `Token` | 积分充值/提现（UUPS 可升级），与 `revives/Token`（PolkaVM 版）功能对齐。`subnet` = BaseBLS 地址，`withdraw` / `withdrawErc20` / `setRechargeFeeRate` / `setWithdrawFeeRate` 仅 subnet 可调。 |
 
 ## 环境变量

@@ -9,15 +9,16 @@
 
 ```
 充值: 用户 ─ETH─▶ Token(Base Sepolia) ─事件 Recharged─▶ tee-node relay ─▶ gateway.Recharge ─▶ 积分入账
-提现: 侧链 ApplyWithdraw ─▶ batch ─▶ DKG BLS 签名 ─▶ BaseBLS.submit(data,hmG1,negSig)
+提现: 侧链 ApplyWithdraw ─▶ batch ─▶ DKG BLS 签名 ─▶ BaseBLS.submit(nonce,data,hmG1,negSig)
         ─0x0f pairing─▶ Token.withdraw(user, points, nonce) ─▶ ETH 到账 / PENDING→claim
 ```
 
 关键约定：
 
-- 网关 = `BaseBLS.sol`（hmG1 = MAP_FP_TO_G1(keccak256(data))，由 Go 侧
-  `BLSSignEIP2537` 链下算好随签名提交；链上只做 0x0f 配对验证 + 目标执行）。
-  `EthBLS.sol`（合约内 0x10 现算 hmG1）用于 ETH/Polkadot Hub 网络。
+- 网关 = `BaseBLS.sol`（nonce 升级后：hmG1 = MAP_FP_TO_G1(keccak256(abi.encode(nonce, data)))，
+  由 Go 侧 `BLSSignEIP2537` 链下算好随签名提交；链上先校验 nonce == nonce()+1（防重放，
+  成功后更新）、`_checkHmG1` 重算比对 hmG1，再做 0x0f 配对验证 + 目标执行）。
+  `EthBLS.sol`（合约内 0x10 现算 hmG1，签名摘要同样含 nonce）用于 ETH/Polkadot Hub 网络。
 - `aggPubkey` = **侧链测试网当前纪元 DKG BLS 群公钥**（EIP-2537 G2，256B），
   不是 vectors.json 里的测试钥。
 - chainID `84532`；换算 `rate=4000, tokenUnit=1e18`（1 ETH = 4000 pt，$4/ETH）。
@@ -28,18 +29,22 @@
 
 - `hack/evm/contract.sh` build 段新增：
   `artifacts/contracts/BaseBLS.sol/BaseBLS.json` → `abigen --type BaseBLS --out $BINDINGS_DIR/bls_base.go`
-- ABI：`submit(bytes data, bytes hmG1, bytes negSig)` /
-  `batchSubmit(bytes[] datas, bytes hmG1, bytes negSig)` / `setAggPubkey(bytes)`
+- ABI（nonce 升级后）：`submit(uint256 nonce, bytes data, bytes hmG1, bytes negSig)` /
+  `batchSubmit(uint256 nonce, bytes[] datas, bytes hmG1, bytes negSig)` /
+  `nonce() view returns (uint256)` / `setAggPubkey(bytes)`；
+  提交必须带 nonce == 链上 nonce()+1，否则 `InvalidNonce`。
 
 ### 1.2 `pkg/chains/evm` EvmChain 支持双网关 ABI
 
 - `client.go`：按配置选择绑定 `bls`（EthBLS）或 `blsBase`（BaseBLS）——
   加 `ChainConfigType.BLSVariant`（默认 eth），或按 chainId 8453/84532→base、其余→eth。
 - `extrinsic.go SignAndSubmit`：Base 变体走 `BLSSignEIP2537` 的 **hmG1EIP**（第 3 返回值），
-  pack `submit(data, hmG1, negSig)` / `batchSubmit(datas, hmG1, negSig)`。
-  msgHash 规则必须与合约一致：
-  - submit: `keccak256(data)`
-  - batchSubmit: `keccak256(abi.encode(bytes[]))`
+  pack `submit(nonce, data, hmG1, negSig)` / `batchSubmit(nonce, datas, hmG1, negSig)`。
+  msgHash 规则必须与合约一致（nonce 升级后，nonce 参与签名摘要）：
+  - submit: `keccak256(abi.encode(uint256 nonce, bytes data))`
+  - batchSubmit: `keccak256(abi.encode(uint256 nonce, bytes[] datas))`
+  批次路径的 nonce 由 BatchCall 折入消息体（EVM.Data = abi.encode(nonce, datas)，
+  即签名消息本身），随 hub 同步批次持久化；单笔路径提交时读链上 nonce()+1。
   ⚠️ M1 第一件事：用 vectors.json 的 `batchSubmit-batch` 三元组对 Go 签名路径做
   逐字节断言（标准答案：`ext/blscontract/golang` 的 `packDynamicBytesArray`），不一致要修。
 - `GetRelayEvents`（EVM relay）：从 Token 代理拉
@@ -89,7 +94,7 @@ node hack/base/state.js --chain baseSepolia --token $TOKEN --bls $BLS         # 
 | T2 | 充值防重放 | relay 重启/回扫不重复入账（`(84532,nonce)` 去重） |
 | T3 | 提现（余额充足）：侧链 `ApplyWithdraw` | BLS submit tx status=1、Token `Withdrawn(...,DONE)`+`WithdrawalDone`、用户收款 |
 | T4 | 提现（合约余额不足） | PENDING 记录 → 注入流动性 → 用户 `claimWithdrawal(nonce)` 到账 |
-| T5 | nonce 幂等 | 同 nonce 重复 submit 不双花 |
+| T5 | nonce 幂等 | 同 nonce 重复 submit 不双花（网关 nonce：第二次被 `InvalidNonce` 拒绝） |
 | T6 | 纪元轮换 | DKG 新纪元后旧 aggPubkey 更新流程：新公钥重新 `setAggPubkey`，跨纪元提现不断 |
 | T7 | 负向 | 篡改 negSig/hmG1/data → BaseBLS revert（fork 测试已覆盖，链上抽查一次） |
 
@@ -114,7 +119,7 @@ node hack/base/state.js --chain baseSepolia --token $TOKEN --bls $BLS         # 
 
 | 风险 | 处置 |
 |------|------|
-| batchSubmit 签名消息与合约 `keccak(abi.encode(datas))` 不一致 | M1 第一件事：vectors.json `batchSubmit-batch` 三元组逐字节断言 |
+| batchSubmit 签名消息与合约 `keccak(abi.encode(nonce, datas))` 不一致 | M1 第一件事：vectors.json `batchSubmit-batch` 三元组逐字节断言（向量自带 nonce 字段） |
 | 公共 RPC 限流 | M1 并行申请私有 Base Sepolia RPC（Ankr/QuickNode/自建 op-node+op-besu） |
 | 纪元轮换窗口丢提现 | T6 演练；必要时提现提交带重试队列 |
 | gas 付款账户管理 | tee-provider ECDSA 私钥进 keystore，与部署钥分离 |

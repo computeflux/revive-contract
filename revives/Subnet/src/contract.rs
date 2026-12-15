@@ -749,6 +749,16 @@ pub mod subnet {
         CODE_VERSIONS.list(0u64, limit)
     }
 
+    /// Fallback：接收原生代币转账。
+    ///
+    /// Token 合约向 SUBNET 划转充值协议费用时使用「空 calldata + value」的 subcall
+    /// （`api.transfer`）。若本合约没有 `payable` fallback，该调用无法匹配任何消息而直接
+    /// revert，导致 Token 侧 recharge / withdraw 以 `TransferFailed` 失败。
+    ///
+    /// 本函数仅接收原生 value，余额由运行时自动入账；不改状态、不发起外部调用，无重入风险。
+    #[revive(fallback, payable)]
+    pub fn fallback() {}
+
     /// SUDO（GOV_CONTRACT）或真实管理员（TEE_CHAIN_MULTI_KEY）均可调用。
     fn ensure_from_gov() -> Result<(), Error> {
         let caller = env().caller();

@@ -59,13 +59,26 @@ async function main() {
   const batch = v.vectors.find((x) => x.name === "batchSubmit-batch");
   const callfail = v.vectors.find((x) => x.name === "submit-callfail");
 
+  // nonce 升级后每个 submit 流都用新部署的合约实例：向量签名绑死
+  // abi.encode(nonce=1, data)（hmG1/negSig 均基于该消息），且合约要求
+  // nonce == 链上 nonce()+1；复用同一实例时第二个成功流会 InvalidNonce /
+  // HmG1Mismatch，测不到真实 gas。freshBLS 部署后重新 setAggPubkey（onlyTarget）。
+  const freshBLS = async () => {
+    const b = await BaseBLS.deploy(targetAddr, g2gen);
+    await b.waitForDeployment();
+    await (await b.connect(signer).setAggPubkey(v.manifest.aggPubkey)).wait();
+    return b;
+  };
+
   // success paths
-  await measure("submit (good, 1 call)", () =>
-    bls.connect(dep).submit(single.targetCalldatas[0], single.hmG1, single.negSig)
-  );
-  await measure("batchSubmit (good, 3 calls)", () =>
-    bls.connect(dep).batchSubmit(batch.targetCalldatas, batch.hmG1, batch.negSig)
-  );
+  await measure("submit (good, 1 call)", async () => {
+    const b = await freshBLS();
+    return b.connect(dep).submit(BigInt(single.nonce), single.targetCalldatas[0], single.hmG1, single.negSig);
+  });
+  await measure("batchSubmit (good, 3 calls)", async () => {
+    const b = await freshBLS();
+    return b.connect(dep).batchSubmit(BigInt(batch.nonce), batch.targetCalldatas, batch.hmG1, batch.negSig);
+  });
 
   // pairing precompile gas in EVM (SolTest): good vs tampered (precompile error path)
   await measure("assertPair good", () =>
@@ -82,15 +95,17 @@ async function main() {
   );
 
   // revert paths (explicit gas cap so gasUsed reflects actual usage)
-  await measure("submit (tampered negSig) -> revert", () =>
-    bls.connect(dep).submit(single.targetCalldatas[0], single.hmG1,
+  await measure("submit (tampered negSig) -> revert", async () => {
+    const b = await freshBLS();
+    return b.connect(dep).submit(BigInt(single.nonce), single.targetCalldatas[0], single.hmG1,
       single.negSig.slice(0, -2) + ((parseInt(single.negSig.slice(-2), 16) ^ 1).toString(16).padStart(2, "0")),
-      { gasLimit: 60000000 })
-  );
-  await measure("submit (target reverts) -> CallFailed", () =>
-    bls.connect(dep).submit(callfail.targetCalldatas[0], callfail.hmG1, callfail.negSig,
-      { gasLimit: 60000000 })
-  );
+      { gasLimit: 60000000 });
+  });
+  await measure("submit (target reverts) -> CallFailed", async () => {
+    const b = await freshBLS();
+    return b.connect(dep).submit(BigInt(callfail.nonce), callfail.targetCalldatas[0], callfail.hmG1, callfail.negSig,
+      { gasLimit: 60000000 });
+  });
 
   // print table
   const w = [34, 6, 12];

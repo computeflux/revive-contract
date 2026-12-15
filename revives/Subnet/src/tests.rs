@@ -455,3 +455,26 @@ fn removed_validator_weight_is_cleared() {
     };
     assert!(subnet::secret_update(id, b"n2".to_vec(), new_ip, 2).is_ok());
 }
+
+/// 回归守护：空 calldata 调用（Token 合约 `api.transfer` 划转手续费的形态）
+/// 必须被分发器路由到 fallback 并干净返回，而不是走 `return_value(REVERT)`。
+/// 若移除 `#[revive(fallback, payable)]`，分发器的 too_short_input 分支会直接 REVERT
+/// （在 off_chain 引擎中表现为 panic），本测试随之失败。
+#[test]
+fn empty_calldata_routes_to_fallback_without_revert() {
+    with_engine(|e| {
+        e.reset();
+        e.set_contract(Address::from([2u8; 20]));
+        e.set_caller(gov_caller());
+        e.set_call_data(&[]); // 空数据 → input_len < 4 → too_short_input 分支
+        e.value_transferred = U256::from(1000u64);
+    });
+    // 空 calldata 应命中 fallback 并正常返回（不触发 REVERT panic）。
+    super::call();
+    with_engine(|e| {
+        assert!(
+            e.return_value.is_none(),
+            "empty-calldata call must not revert when a fallback exists"
+        );
+    });
+}
